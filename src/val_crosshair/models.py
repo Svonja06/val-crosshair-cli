@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-
 COLOR_PRESETS: dict[int, str] = {
     0: "FFFFFF",
     1: "00FF00",
