@@ -1,0 +1,11 @@
+# Built-in val-crosshair presets
+# Usage: val-crosshair preview --preset <name>
+
+classic
+0
+
+dot
+0;P;h;0;d;1;z;3;a;1;0b;0;1b;0
+
+pro-cyan
+0;P;c;5;h;0;0l;4;0o;2;0a;1;0f;0;1b;0
