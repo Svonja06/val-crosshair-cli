@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "val-crosshair"
 version = "0.1.0"
-description = "Zero-dependency CLI to validate, inspect, diff, and preview Valorant crosshair codes"
+description = "Zero-dependency CLI to validate, inspect, diff, preview, and store Valorant crosshair codes"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
