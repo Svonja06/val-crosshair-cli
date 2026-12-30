@@ -9,6 +9,18 @@ from pathlib import Path
 
 from val_crosshair import __version__
 from val_crosshair.diff import diff_profiles
+from val_crosshair.library import (
+    LibraryError,
+    export_json,
+    export_txt,
+    get_profile,
+    import_profiles,
+    list_profiles,
+    remove_profile,
+    resolve_code_or_profile,
+    save_profile,
+    select_profiles,
+)
 from val_crosshair.models import COLOR_NAMES, CrosshairProfile
 from val_crosshair.parser import ParseError, parse_code, validate_code
 from val_crosshair.presets import PRESETS, get_preset
@@ -19,7 +31,9 @@ from val_crosshair.svg import render_svg
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="val-crosshair",
-        description="Validate, inspect, diff, and preview Valorant crosshair profile codes.",
+        description=(
+            "Validate, inspect, diff, preview, and store Valorant crosshair profile codes."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"val-crosshair {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -33,12 +47,17 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--json", action="store_true", help="Emit resolved settings as JSON")
 
     diff = sub.add_parser("diff", help="Compare two crosshair profile codes")
-    diff.add_argument("code_a", help="First crosshair code")
-    diff.add_argument("code_b", help="Second crosshair code")
+    diff.add_argument("code_a", help="First crosshair code or @NAME saved profile")
+    diff.add_argument("code_b", help="Second crosshair code or @NAME saved profile")
     diff.add_argument("--json", action="store_true", help="Emit differences as JSON")
 
     preview = sub.add_parser("preview", help="Render a terminal or SVG preview")
     _add_code_args(preview)
+    preview.add_argument(
+        "--profile",
+        metavar="NAME",
+        help="Use a saved profile instead of a raw code",
+    )
     preview.add_argument(
         "--no-color",
         action="store_true",
@@ -56,6 +75,48 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("primary", "ads", "sniper"),
         default="primary",
         help="Which resolved section to preview (default: primary)",
+    )
+
+    profiles = sub.add_parser("profiles", help="Manage a local library of named crosshair codes")
+    profiles_sub = profiles.add_subparsers(dest="profiles_command", required=True)
+
+    save = profiles_sub.add_parser("save", help="Save a named crosshair code")
+    save.add_argument("name", help="Profile name")
+    save.add_argument("code", help="Valorant crosshair profile code")
+    save.add_argument("--note", help="Optional note stored with the profile")
+    save.add_argument("--force", action="store_true", help="Overwrite an existing profile")
+
+    list_cmd = profiles_sub.add_parser("list", help="List saved profiles")
+    list_cmd.add_argument("--json", action="store_true", help="Emit saved profiles as JSON")
+
+    show = profiles_sub.add_parser("show", help="Show a saved profile and its resolved settings")
+    show.add_argument("name", help="Profile name")
+    show.add_argument("--json", action="store_true", help="Emit resolved settings as JSON")
+
+    remove = profiles_sub.add_parser("remove", help="Remove a saved profile")
+    remove.add_argument("name", help="Profile name")
+
+    export = profiles_sub.add_parser("export", help="Export saved profiles")
+    export.add_argument("names", nargs="*", help="Profile names to export (default: all)")
+    export.add_argument(
+        "--format",
+        choices=("txt", "json"),
+        default="json",
+        help="Export format (default: json)",
+    )
+    export.add_argument(
+        "-o",
+        "--output",
+        metavar="FILE",
+        help="Write export to FILE instead of stdout",
+    )
+
+    import_cmd = profiles_sub.add_parser("import", help="Import profiles from a txt or json file")
+    import_cmd.add_argument("file", help="Library JSON file or txt file of name<TAB>code lines")
+    import_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing profile names",
     )
     return parser
 
@@ -75,14 +136,18 @@ def _add_code_args(parser: argparse.ArgumentParser) -> None:
 
 def _resolve_code(args: argparse.Namespace) -> str:
     preset = getattr(args, "preset", None)
+    profile_name = getattr(args, "profile", None)
     code = getattr(args, "code", None)
-    if preset and code:
-        raise ParseError("provide either a profile code or --preset, not both")
+    selected = [item for item in (preset, profile_name, code) if item]
+    if len(selected) > 1:
+        raise ParseError("provide only one of a profile code, --preset, or --profile")
     if preset:
         return get_preset(preset)
+    if profile_name:
+        return get_profile(profile_name).code
     if code is not None:
         return code
-    raise ParseError("missing crosshair code (pass a code or --preset)")
+    raise ParseError("missing crosshair code (pass a code, --preset, or --profile)")
 
 
 def _print_errors(errors: list[str], *, as_json: bool) -> None:
@@ -179,9 +244,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_diff(args: argparse.Namespace) -> int:
     try:
-        left = parse_code(args.code_a)
-        right = parse_code(args.code_b)
-    except ParseError as exc:
+        left = parse_code(resolve_code_or_profile(args.code_a))
+        right = parse_code(resolve_code_or_profile(args.code_b))
+    except (ParseError, LibraryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     differences = diff_profiles(left, right)
@@ -206,7 +271,7 @@ def _cmd_preview(args: argparse.Namespace) -> int:
     try:
         code = _resolve_code(args)
         profile = parse_code(code)
-    except (ParseError, KeyError) as exc:
+    except (ParseError, KeyError, LibraryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(render_terminal(profile, color=not args.no_color, section=args.section))
@@ -216,6 +281,101 @@ def _cmd_preview(args: argparse.Namespace) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(svg, encoding="utf-8")
         print(f"wrote {path}", file=sys.stderr)
+    return 0
+
+
+def _cmd_profiles(args: argparse.Namespace) -> int:
+    command = args.profiles_command
+    try:
+        if command == "save":
+            return _cmd_profiles_save(args)
+        if command == "list":
+            return _cmd_profiles_list(args)
+        if command == "show":
+            return _cmd_profiles_show(args)
+        if command == "remove":
+            return _cmd_profiles_remove(args)
+        if command == "export":
+            return _cmd_profiles_export(args)
+        if command == "import":
+            return _cmd_profiles_import(args)
+    except LibraryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"error: unknown profiles command {command}", file=sys.stderr)
+    return 2
+
+
+def _cmd_profiles_save(args: argparse.Namespace) -> int:
+    saved = save_profile(args.name, args.code, note=args.note, force=args.force)
+    print(f"saved {saved.name}")
+    return 0
+
+
+def _cmd_profiles_list(args: argparse.Namespace) -> int:
+    profiles = list_profiles()
+    if args.json:
+        json.dump([item.to_dict() for item in profiles], sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+    for item in profiles:
+        if item.note:
+            print(f"{item.name}\t{item.note}")
+        else:
+            print(item.name)
+    return 0
+
+
+def _cmd_profiles_show(args: argparse.Namespace) -> int:
+    saved = get_profile(args.name)
+    try:
+        profile = parse_code(saved.code)
+    except ParseError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        json.dump(
+            {
+                "name": saved.name,
+                "code": saved.code,
+                "note": saved.note,
+                "resolved": profile.to_dict(),
+            },
+            sys.stdout,
+            indent=2,
+        )
+        sys.stdout.write("\n")
+        return 0
+    print(f"name: {saved.name}")
+    print(f"code: {saved.code}")
+    if saved.note:
+        print(f"note: {saved.note}")
+    print(_inspect_text(profile))
+    return 0
+
+
+def _cmd_profiles_remove(args: argparse.Namespace) -> int:
+    removed = remove_profile(args.name)
+    print(f"removed {removed.name}")
+    return 0
+
+
+def _cmd_profiles_export(args: argparse.Namespace) -> int:
+    profiles = select_profiles(args.names)
+    payload = export_txt(profiles) if args.format == "txt" else export_json(profiles)
+    if args.output:
+        path = Path(args.output)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+        print(f"wrote {path}", file=sys.stderr)
+        return 0
+    sys.stdout.write(payload)
+    return 0
+
+
+def _cmd_profiles_import(args: argparse.Namespace) -> int:
+    imported = import_profiles(Path(args.file), force=args.force)
+    print(f"imported {len(imported)} profile(s)")
     return 0
 
 
@@ -230,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_diff(args)
     if args.command == "preview":
         return _cmd_preview(args)
+    if args.command == "profiles":
+        return _cmd_profiles(args)
     parser.error(f"unknown command {args.command}")
     return 2
 
